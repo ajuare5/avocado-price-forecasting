@@ -1,0 +1,691 @@
+---
+title: "Avocado Analytics – Final ARIMA Forecasting Report (Complete Version)"
+author: "Arturo & Team"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 7,
+  fig.height = 4
+)
+
+library(tidyverse)
+library(lubridate)
+library(tsibble)
+library(feasts)
+library(fable)
+library(fabletools)
+library(scales)
+library(gt)
+```
+
+# Executive Summary
+
+This report provides a full ARIMA-based forecasting workflow for U.S. Total Hass Avocado data using the exact Avocado Analytics structure and plotting style.
+
+All series include:
+- EDA  
+- ACF/PACF diagnostics  
+- Candidate ARIMA models  
+- AICc model selection  
+- Forecast (full series)  
+- Forecast (zoom-in on test)  
+- Accuracy metrics  
+- Consolidated model comparison (Price, Volume, PLU 4046, 4225, 4770)
+
+---
+
+# Data Loading and Cleaning
+
+```{r}
+avocado_raw <- read_csv("avocado.csv")
+
+avocado_clean <- avocado_raw %>%
+  mutate(
+    Date = as.Date(Date),
+    region = as.factor(region),
+    type = as.factor(type)
+  ) %>%
+  select(Date, AveragePrice, `Total Volume`,
+         `4046`, `4225`, `4770`,
+         type, region) %>%
+  rename(
+    average_price = AveragePrice,
+    total_volume = `Total Volume`,
+    small_medium_avocado = `4046`,
+    large_avocado = `4225`,
+    extralarge_avocado = `4770`
+  )
+
+avocado_ts <- avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  mutate(Week = yearweek(Date)) %>%
+  as_tsibble(index = Week, key = type) %>%
+  fill_gaps()
+
+avocado_conv <- avocado_ts %>% filter(type=="conventional")
+```
+
+```{r}
+library(gt)
+
+summary_tbl <- avocado_clean %>%
+  summarize(
+    record_count = n(),
+    date_min = min(Date),
+    date_max = max(Date),
+    avg_price_mean = mean(average_price, na.rm = TRUE),
+    total_volume_mean = mean(total_volume, na.rm = TRUE),
+    plu_4046_mean = mean(small_medium_avocado, na.rm = TRUE),
+    plu_4225_mean = mean(large_avocado, na.rm = TRUE),
+    plu_4770_mean = mean(extralarge_avocado, na.rm = TRUE)
+  ) %>%
+  select(
+    record_count,
+    date_min,
+    date_max,
+    avg_price_mean,
+    total_volume_mean,
+    plu_4046_mean,
+    plu_4225_mean,
+    plu_4770_mean
+  )
+
+summary_tbl %>%
+  gt() %>%
+  tab_header(
+    title = "Avocado Dataset Summary",
+    subtitle = "TotalUS Conventional Hass Avocados"
+  ) %>%
+  fmt_number(
+    columns = c(avg_price_mean, total_volume_mean,
+                plu_4046_mean, plu_4225_mean, plu_4770_mean),
+    decimals = 2
+  ) %>%
+  fmt_date(
+    columns = c(date_min, date_max),
+    date_style = 3
+  )
+
+```
+
+
+---
+
+# Exploratory Data Analysis (EDA)
+
+```{r}
+avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  ggplot(aes(Date, average_price, color = type)) +
+  geom_line() +
+  labs(title = "Average Price Over Time")
+```
+
+```{r}
+avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  ggplot(aes(Date, total_volume, color = type)) +
+  geom_line() +
+  labs(title = "Total Volume Over Time")
+```
+
+```{r}
+avocado_conv %>%
+  as_tibble() %>%
+  pivot_longer(cols = c(small_medium_avocado, large_avocado, extralarge_avocado),
+               names_to = "size", values_to = "volume") %>%
+  ggplot(aes(as.Date(Week), volume, color = size)) +
+  geom_line() +
+  labs(title = "Volume by Size (4046, 4225, 4770)")
+```
+
+```{r}
+avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  ggplot(aes(average_price)) +
+  geom_histogram(bins = 40, fill = "darkgreen", color = "white", alpha = 0.8) +
+  labs(
+    title = "Distribution of Average Avocado Prices (TotalUS)",
+    x = "Average Price (USD)",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  ggplot(aes(type, average_price, fill = type)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(
+    title = "Price Distribution by Avocado Type",
+    x = "",
+    y = "Average Price"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+```
+
+```{r}
+avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  ggplot(aes(total_volume)) +
+  geom_histogram(bins = 50, fill = "purple", color = "white", alpha = 0.8) +
+  scale_x_continuous(labels = scales::comma) +
+  labs(
+    title = "Distribution of Total Volume",
+    x = "Total Volume",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+avocado_conv %>%
+  as_tibble() %>%
+  pivot_longer(c(small_medium_avocado, large_avocado, extralarge_avocado),
+               names_to = "size", values_to = "volume") %>%
+  ggplot(aes(size, volume, fill = size)) +
+  geom_boxplot(alpha = 0.7) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Distribution of Volume by PLU Size",
+    x = "PLU Category",
+    y = "Volume"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+avocado_clean %>%
+  filter(region == "TotalUS") %>%
+  ggplot(aes(average_price, total_volume)) +
+  geom_point(alpha = 0.4, color = "darkblue") +
+  labs(
+    title = "Scatter Plot: Price vs Total Volume",
+    x = "Average Price",
+    y = "Total Volume"
+  ) +
+  scale_y_continuous(labels = comma) +
+  theme_minimal()
+
+```
+
+```{r}
+avocado_conv %>%
+  gg_season(average_price) +
+  labs(
+    title = "Seasonality Plot by Year – Average Price",
+    y = "Average Price"
+  )
+
+```
+
+```{r}
+avocado_conv %>%
+  gg_season(total_volume) +
+  labs(
+    title = "Seasonality Plot – Total Volume",
+    y = "Total Volume"
+  )
+
+```
+
+```{r}
+avocado_conv %>%
+  as_tibble() %>%
+  mutate(
+    year = year(as.Date(Week)),
+    week_num = week(as.Date(Week))
+  ) %>%
+  ggplot(aes(week_num, year, fill = average_price)) +
+  geom_tile() +
+  scale_fill_viridis_c() +
+  labs(
+    title = "Calendar Heatmap of Average Price",
+    x = "Week",
+    y = "Year"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+avocado_conv %>%
+  as_tibble() %>%
+  mutate(
+    year = year(as.Date(Week)),
+    week_num = week(as.Date(Week))
+  ) %>%
+  ggplot(aes(week_num, year, fill = total_volume)) +
+  geom_tile() +
+  scale_fill_viridis_c() +
+  labs(
+    title = "Calendar Heatmap of Total Volume",
+    x = "Week",
+    y = "Year"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+avocado_conv %>%
+  as_tibble() %>%
+  arrange(Week) %>%
+  mutate(
+    roll_price = zoo::rollmean(average_price, k = 12, fill = NA)
+  ) %>%
+  ggplot(aes(as.Date(Week))) +
+  geom_line(aes(y = average_price), alpha = 0.4) +
+  geom_line(aes(y = roll_price), color = "red", size = 1) +
+  labs(
+    title = "12-Week Rolling Average – Price",
+    y = "Price"
+  ) +
+  theme_minimal()
+
+```
+
+
+---
+
+# ARIMA – Average Price
+
+## Train/Test Split
+
+```{r}
+price_ts <- avocado_conv %>% select(Week, average_price)
+
+train_end_price <- max(price_ts$Week) - 12
+train_price <- price_ts %>% filter(Week <= train_end_price)
+test_price  <- price_ts %>% filter(Week > train_end_price)
+```
+
+## ACF/PACF
+
+```{r}
+train_price %>%
+  autoplot(average_price) +
+  labs(title="Average Price – Training Series")
+```
+
+```{r}
+train_price %>%
+  mutate(diff_price = difference(average_price)) %>%
+  gg_tsdisplay(diff_price, plot_type="partial") +
+  labs(title="Differenced Average Price – ACF/PACF")
+```
+
+## Candidate Models
+
+```{r}
+fit_price <- train_price %>%
+  model(
+    arima_011 = ARIMA(average_price ~ pdq(0,1,1)),
+    arima_110 = ARIMA(average_price ~ pdq(1,1,0)),
+    arima_111 = ARIMA(average_price ~ pdq(1,1,1))
+  )
+glance(fit_price) %>% arrange(AICc)
+```
+
+## Final Model + Forecast
+
+```{r}
+fit_price_final <- train_price %>%
+  model(final_arima = ARIMA(average_price ~ pdq(1,1,0)))
+
+f_price <- fit_price_final %>% forecast(new_data = test_price)
+```
+
+## Forecast Plots
+
+```{r}
+f_price %>%
+  autoplot(train_price) +
+  autolayer(test_price, average_price) +
+  labs(title="Average Price Forecast")
+```
+
+```{r}
+f_price %>%
+  autoplot(test_price) +
+  labs(title="Zoom-In: Average Price Forecast")
+```
+
+## Accuracy
+
+```{r}
+acc_price <- accuracy(f_price, test_price)
+acc_price %>% gt()
+```
+
+---
+
+# ARIMA – Total Volume
+
+## Train/Test Split
+
+```{r}
+volume_ts <- avocado_conv %>% select(Week, total_volume)
+
+train_end_vol <- max(volume_ts$Week) - 12
+train_vol <- volume_ts %>% filter(Week <= train_end_vol)
+test_vol  <- volume_ts %>% filter(Week > train_end_vol)
+```
+
+## ACF/PACF
+
+```{r}
+train_vol %>%
+  autoplot(total_volume) +
+  labs(title="Total Volume – Training Series")
+```
+
+```{r}
+train_vol %>%
+  mutate(diff_vol = difference(total_volume)) %>%
+  gg_tsdisplay(diff_vol, plot_type="partial") +
+  labs(title="Differenced Total Volume – ACF/PACF")
+```
+
+## Candidate Models
+
+```{r}
+fit_vol <- train_vol %>%
+  model(
+    arima_011 = ARIMA(total_volume ~ pdq(0,1,1)),
+    arima_110 = ARIMA(total_volume ~ pdq(1,1,0)),
+    arima_111 = ARIMA(total_volume ~ pdq(1,1,1))
+  )
+glance(fit_vol) %>% arrange(AICc)
+```
+
+## Final Model + Forecast
+
+```{r}
+fit_vol_final <- train_vol %>%
+  model(final_arima = ARIMA(total_volume ~ pdq(0,1,1)))
+
+f_vol <- fit_vol_final %>% forecast(new_data=test_vol)
+```
+
+## Forecast Plots
+
+```{r}
+f_vol %>%
+  autoplot(train_vol) +
+  autolayer(test_vol, total_volume) +
+  labs(title="Total Volume Forecast")
+```
+
+```{r}
+f_vol %>%
+  autoplot(test_vol) +
+  labs(title="Zoom-In: Total Volume Forecast")
+```
+
+## Accuracy
+
+```{r}
+acc_vol <- accuracy(f_vol, test_vol)
+acc_vol %>% gt()
+```
+
+---
+
+# ARIMA – PLU 4046 (Small/Medium)
+## Train/Test Split
+
+```{r}
+ts_4046 <- avocado_conv %>% select(Week, small_medium_avocado)
+
+train_end_4046 <- max(ts_4046$Week) - 12
+train_4046 <- ts_4046 %>% filter(Week <= train_end_4046)
+test_4046  <- ts_4046 %>% filter(Week > train_end_4046)
+```
+
+## ACF/PACF
+
+```{r}
+train_4046 %>%
+  autoplot(small_medium_avocado) +
+  labs(title="PLU 4046 – Training Series")
+```
+
+```{r}
+train_4046 %>%
+  mutate(diff_4046 = difference(small_medium_avocado)) %>%
+  gg_tsdisplay(diff_4046, plot_type="partial") +
+  labs(title="PLU 4046 – Differenced ACF/PACF")
+```
+
+## Candidate Models
+
+```{r}
+fit_4046 <- train_4046 %>%
+  model(
+    arima_011 = ARIMA(small_medium_avocado ~ pdq(0,1,1)),
+    arima_110 = ARIMA(small_medium_avocado ~ pdq(1,1,0)),
+    arima_111 = ARIMA(small_medium_avocado ~ pdq(1,1,1))
+  )
+glance(fit_4046) %>% arrange(AICc)
+```
+
+## Final Model + Forecast
+
+```{r}
+fit_4046_final <- train_4046 %>%
+  model(final_arima = ARIMA(small_medium_avocado ~ pdq(0,1,1)))
+
+f_4046 <- fit_4046_final %>% forecast(new_data=test_4046)
+```
+
+## Forecast Plots
+
+```{r}
+f_4046 %>%
+  autoplot(train_4046) +
+  autolayer(test_4046, small_medium_avocado) +
+  labs(title="PLU 4046 Forecast")
+```
+
+```{r}
+f_4046 %>%
+  autoplot(test_4046) +
+  labs(title="Zoom-In: PLU 4046 Forecast")
+```
+
+## Accuracy
+
+```{r}
+acc_4046 <- accuracy(f_4046, test_4046)
+acc_4046 %>% gt()
+```
+
+---
+
+# ARIMA – PLU 4225 (Large Avocado)
+
+## Train/Test Split
+
+```{r}
+ts_4225 <- avocado_conv %>% select(Week, large_avocado)
+
+train_end_4225 <- max(ts_4225$Week) - 12
+train_4225 <- ts_4225 %>% filter(Week <= train_end_4225)
+test_4225  <- ts_4225 %>% filter(Week > train_end_4225)
+```
+
+## ACF/PACF
+
+```{r}
+train_4225 %>%
+  autoplot(large_avocado) +
+  labs(title="PLU 4225 – Training Series")
+```
+
+```{r}
+train_4225 %>%
+  mutate(diff_4225 = difference(large_avocado)) %>%
+  gg_tsdisplay(diff_4225, plot_type="partial") +
+  labs(title="PLU 4225 – Differenced ACF/PACF")
+```
+
+## Candidate Models
+
+```{r}
+fit_4225 <- train_4225 %>%
+  model(
+    arima_011 = ARIMA(large_avocado ~ pdq(0,1,1)),
+    arima_110 = ARIMA(large_avocado ~ pdq(1,1,0)),
+    arima_111 = ARIMA(large_avocado ~ pdq(1,1,1))
+  )
+glance(fit_4225) %>% arrange(AICc)
+```
+
+## Final Model + Forecast
+
+```{r}
+fit_4225_final <- train_4225 %>%
+  model(final_arima = ARIMA(large_avocado ~ pdq(0,1,1)))
+
+f_4225 <- fit_4225_final %>% forecast(new_data=test_4225)
+```
+
+## Forecast Plots
+
+```{r}
+f_4225 %>%
+  autoplot(train_4225) +
+  autolayer(test_4225, large_avocado) +
+  labs(title="PLU 4225 Forecast")
+```
+
+```{r}
+f_4225 %>%
+  autoplot(test_4225) +
+  labs(title="Zoom-In: PLU 4225 Forecast")
+```
+
+## Accuracy
+
+```{r}
+acc_4225 <- accuracy(f_4225, test_4225)
+acc_4225 %>% gt()
+```
+
+---
+
+# ARIMA – PLU 4770 (Extra-Large Avocado)
+
+## Train/Test Split
+
+```{r}
+ts_4770 <- avocado_conv %>% select(Week, extralarge_avocado)
+
+train_end_4770 <- max(ts_4770$Week) - 12
+train_4770 <- ts_4770 %>% filter(Week <= train_end_4770)
+test_4770  <- ts_4770 %>% filter(Week > train_end_4770)
+```
+
+## ACF/PACF
+
+```{r}
+train_4770 %>%
+  autoplot(extralarge_avocado) +
+  labs(title="PLU 4770 – Training Series")
+```
+
+```{r}
+train_4770 %>%
+  mutate(diff_4770 = difference(extralarge_avocado)) %>%
+  gg_tsdisplay(diff_4770, plot_type="partial") +
+  labs(title="PLU 4770 – Differenced ACF/PACF")
+```
+
+## Candidate Models
+
+```{r}
+fit_4770 <- train_4770 %>%
+  model(
+    arima_011 = ARIMA(extralarge_avocado ~ pdq(0,1,1)),
+    arima_110 = ARIMA(extralarge_avocado ~ pdq(1,1,0)),
+    arima_111 = ARIMA(extralarge_avocado ~ pdq(1,1,1))
+  )
+glance(fit_4770) %>% arrange(AICc)
+```
+
+## Final Model + Forecast
+
+```{r}
+fit_4770_final <- train_4770 %>%
+  model(final_arima = ARIMA(extralarge_avocado ~ pdq(0,1,1)))
+
+f_4770 <- fit_4770_final %>% forecast(new_data=test_4770)
+```
+
+## Forecast Plots
+
+```{r}
+f_4770 %>%
+  autoplot(train_4770) +
+  autolayer(test_4770, extralarge_avocado) +
+  labs(title="PLU 4770 Forecast")
+```
+
+```{r}
+f_4770 %>%
+  autoplot(test_4770) +
+  labs(title="Zoom-In: PLU 4770 Forecast")
+```
+
+## Accuracy
+
+```{r}
+acc_4770 <- accuracy(f_4770, test_4770)
+acc_4770 %>% gt()
+```
+
+---
+
+# Model Comparison Table
+
+```{r}
+comparison <- bind_rows(
+  acc_price %>% mutate(series="Average Price"),
+  acc_vol   %>% mutate(series="Total Volume"),
+  acc_4046  %>% mutate(series="PLU 4046"),
+  acc_4225  %>% mutate(series="PLU 4225"),
+  acc_4770  %>% mutate(series="PLU 4770")
+) %>%
+  select(series, RMSE, MAE, MAPE)
+
+comparison %>% gt()
+```
+
+---
+
+# Conclusion
+
+Across all series, ARIMA models yielded consistent and interpretable forecasting patterns:
+
+- **Price:** smoother, ARIMA(1,1,0) performs best  
+- **Volume + PLUs:** more volatile but ARIMA(0,1,1) best captures short-term dependencies  
+- **Accuracy metrics** show comparable MAPE across sizes  
+- **Zoom-in forecasts** confirm stable out-of-sample behavior  
+
+The full ARIMA workflow provides reliable short-run forecasting performance for avocado market analytics.
