@@ -2,6 +2,8 @@
 
 Time series analysis and forecasting of avocado prices and sales volumes across 54 U.S. markets using ARIMA, Exponential Smoothing, and Bayesian methods — applied to weekly retail scanner data from the Hass Avocado Board (Jan 2015 – Mar 2018).
 
+[View Report](report.pdf) | [View Slides](presentation.pdf)
+
 ## Team
 - Arturo Juarez Jr.
 - Alex Edwards
